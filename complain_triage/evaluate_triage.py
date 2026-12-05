@@ -2,69 +2,242 @@
 import pandas as pd
 from pathlib import Path
 
-folder = Path(__file__).resolve().parent
+# Find the data folder
+project_root = Path(__file__).resolve().parent.parent
+data_folder = project_root / "data"
 
-# Load predictions and expected labels
-results = pd.read_csv(folder / "triage_results.csv")
-expected = pd.read_csv(folder / "expected_labels.csv")
+# Load AI predictions and human labels
+results = pd.read_csv(data_folder / "cfpb_triage_results.csv")
+expected = pd.read_csv(data_folder / "human_labeling_sheet.csv")
 
-# Match records by complaint ID
+# Check for duplicate complaint IDs
+if expected["complaint_id"].duplicated().any():
+    raise ValueError("Duplicate complaint IDs found in human_labeling_sheet.csv")
+
+# Keep only successfully processed complaints
+results = results[results["status"] == "success"].copy()
+
+# Match AI predictions with human labels
 df = results.merge(
     expected,
-    on="id",
+    on="complaint_id",
     how="inner",
     validate="one_to_one"
 )
 
-if len(df) != len(expected) or len(df) != len(results):
-    raise ValueError("Missing or unmatched complaint IDs")
+# Check whether all human-labelled complaints were matched
+if len(df) != len(expected):
+    missing = set(expected["complaint_id"]) - set(df["complaint_id"])
 
-# Compare department predictions
+    raise ValueError(
+        f"{len(missing)} labelled complaints are missing "
+        f"from successful AI results: {missing}"
+    )
+
+if len(df) == 0:
+    raise ValueError("No matching complaints available for evaluation.")
+
+
+# Standardize category text
+def clean_category(value):
+    return (
+        str(value)
+        .strip()
+        .lower()
+        .replace("_", " ")
+    )
+
+
+# Convert AI's seven categories into four broad categories
+category_mapping = {
+    "payments billing": "billing refunds",
+    "account services": "account access",
+    "fraud security": "fraud security",
+    "credit reporting": "general support",
+    "debt collection": "general support",
+    "loans mortgages": "general support",
+    "general other": "general support"
+}
+
+# Clean AI categories
+df["predicted_category_clean"] = (
+    df["category"].apply(clean_category)
+)
+
+# Clean human categories
+df["expected_category_clean"] = (
+    df["expected_category"].apply(clean_category)
+)
+
+# Map AI categories into four broad categories
+df["predicted_category_clean"] = (
+    df["predicted_category_clean"].map(category_mapping)
+)
+
+# Map human categories into the same four broad categories
+expected_mapping = {
+    "billing refunds": "billing refunds",
+    "account access": "account access",
+    "fraud security": "fraud security",
+    "general support": "general support",
+    "debt collection": "general support",
+    "loans mortgages": "general support",
+    "credit reporting": "general support"
+}
+
+df["expected_category_clean"] = (
+    df["expected_category_clean"].map(expected_mapping)
+)
+
+# Check for labels that could not be mapped
+if df["predicted_category_clean"].isna().any():
+    raise ValueError("Some AI categories could not be mapped.")
+
+if df["expected_category_clean"].isna().any():
+    raise ValueError("Some human categories could not be mapped.")
+
+# Compare broad categories
 df["routing_correct"] = (
-    df["department"] == df["expected_department"]
+    df["predicted_category_clean"] ==
+    df["expected_category_clean"]
 )
 
 routing_accuracy = df["routing_correct"].mean()
 
-# Convert human review values to booleans
+
+# Convert values into True or False
 def to_bool(value):
+
     if isinstance(value, bool):
         return value
+
     if str(value).strip().lower() == "true":
         return True
+
     if str(value).strip().lower() == "false":
         return False
+
     raise ValueError(f"Invalid human review value: {value}")
 
-df["predicted_review"] = df["needs_human_review"].apply(to_bool)
+
+# Find complaints with missing human review labels
+missing_labels = df[df["expected_human_review"].isna()]
+
+if len(missing_labels) > 0:
+    print("\nComplaints with missing human review labels:")
+    print(
+        missing_labels[
+            ["complaint_id", "expected_category"]
+        ].to_string(index=False)
+    )
+    raise ValueError("Please complete the missing human review labels.")
+
+# Convert AI and human review decisions
+df["predicted_review"] = df["requires_human"].apply(to_bool)
 df["expected_review"] = df["expected_human_review"].apply(to_bool)
 
-# Evaluate mandatory human-review detection
-tp = ((df["predicted_review"]) & (df["expected_review"])).sum()
-fn = ((~df["predicted_review"]) & (df["expected_review"])).sum()
-fp = ((df["predicted_review"]) & (~df["expected_review"])).sum()
 
+# Calculate confusion matrix values
+tp = (
+    df["predicted_review"] & df["expected_review"]
+).sum()
+
+fn = (
+    ~df["predicted_review"] & df["expected_review"]
+).sum()
+
+fp = (
+    df["predicted_review"] & ~df["expected_review"]
+).sum()
+
+tn = (
+    ~df["predicted_review"] & ~df["expected_review"]
+).sum()
+
+
+# Calculate precision and recall
 review_recall = tp / (tp + fn) if (tp + fn) else 0
 review_precision = tp / (tp + fp) if (tp + fp) else 0
 
+
+# Display evaluation results
 print("\n===== PAYGUARD TRIAGE EVALUATION =====")
-print("Total complaints:", len(df))
+
+print("Human-labelled complaints:", len(expected))
+print("Successfully evaluated complaints:", len(df))
+
 print(f"Routing Accuracy: {routing_accuracy:.2%}")
 print(f"Human Review Recall: {review_recall:.2%}")
 print(f"Human Review Precision: {review_precision:.2%}")
 
-print("\nIncorrectly Routed Complaints:")
-wrong = df[~df["routing_correct"]]
-print(
-    wrong[
-        ["id", "complaint", "department", "expected_department"]
-    ].to_string(index=False)
+print("\nHuman Review Confusion Matrix:")
+print("True Positives:", tp)
+print("False Negatives:", fn)
+print("False Positives:", fp)
+print("True Negatives:", tn)
+
+
+# Show category-wise routing performance
+print("\n===== CATEGORY-WISE ROUTING RESULTS =====")
+
+category_results = df.groupby("expected_category_clean")[
+    "routing_correct"
+].agg(["count", "mean"])
+
+category_results = category_results.rename(
+    columns={
+        "count": "complaints",
+        "mean": "accuracy"
+    }
 )
 
-print("\nMissed Human Review Cases:")
-missed = df[df["expected_review"] & ~df["predicted_review"]]
-print(
-    missed[
-        ["id", "complaint", "department"]
-    ].to_string(index=False)
-)
+print(category_results.to_string())
+
+
+# Show incorrect routing decisions
+print("\n===== INCORRECTLY ROUTED COMPLAINTS =====")
+
+wrong = df[~df["routing_correct"]]
+
+if len(wrong) > 0:
+    print(
+        wrong[
+            [
+                "complaint_id",
+                "category",
+                "expected_category"
+            ]
+        ].to_string(index=False)
+    )
+else:
+    print("No incorrect routing decisions.")
+
+
+# Show complaints that should have been reviewed but were not
+print("\n===== MISSED HUMAN REVIEW CASES =====")
+
+missed = df[
+    df["expected_review"] & ~df["predicted_review"]
+]
+
+if len(missed) > 0:
+    print(
+        missed[
+            [
+                "complaint_id",
+                "category",
+                "urgency",
+                "requires_human"
+            ]
+        ].to_string(index=False)
+    )
+else:
+    print("No missed human-review cases.")
+
+
+# Save detailed comparison results
+evaluation_path = data_folder / "triage_evaluation_details.csv"
+
+df.to_csv(evaluation_path, index=False)
+
+print("\nDetailed evaluation saved to:", evaluation_path)

@@ -18,12 +18,21 @@ sample = df[features].head(30)
 fraud_scores = model.predict_proba(sample)[:, 1]
 predictions = (fraud_scores >= threshold).astype(int)
 results = pd.DataFrame({
+    "Transaction Amount": df["Amount"].head(30),
+    "Actual Class": df["Class"].head(30),
     "Fraud Score": fraud_scores,
     "Prediction": predictions
 })
-results["Prediction"] = results["Prediction"].map(
-{0: "Genuine",
-  1: "Suspicious"}
-)
+
+results["Actual Class"] = results["Actual Class"].map({
+    0: "Genuine",
+    1: "Fraud"
+})
+
+results["Prediction"] = results["Prediction"].map({
+    0: "Genuine",
+    1: "Suspicious"
+})
+
 print("Fraud Detection Results for Sample Transactions:")
-print(results)
+print(results.to_string(index=False))
